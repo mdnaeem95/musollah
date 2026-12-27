@@ -10,107 +10,87 @@ struct PrayerDay: Codable {
 struct PrayerTimesEntry: TimelineEntry {
     let date: Date
     let prayerTimes: [String: String]
-    let lastUpdated: Date?
     let dataSource: DataSource
-    
+
     enum DataSource {
-        case live, sample, error
+        /// Official times for this entry's day.
+        case live
+        /// Example times. Only for the placeholder and the widget gallery.
+        case sample
+        /// Nothing saved for this day. The views ask the user to open the app.
+        case missing
     }
 }
 
 // MARK: - Provider
 struct Provider: TimelineProvider {
+    private static let suiteName = "group.com.rihlah.prayerTimesWidget"
+    // Year-agnostic key written by widgetBridge.ts; fall back to the legacy
+    // key so older app builds (which only wrote "prayerTimes2025") still work.
+    private static let dataKey = "prayerTimesData"
+    private static let legacyDataKey = "prayerTimes2025"
+    /// Days built ahead, so the times still change at midnight if iOS delays
+    /// the next refresh.
+    private static let daysAhead = 3
+
     func placeholder(in context: Context) -> PrayerTimesEntry {
-        PrayerTimesEntry(
-            date: Date(),
-            prayerTimes: samplePrayerTimes,
-            lastUpdated: nil,
-            dataSource: .sample
-        )
+        PrayerTimesEntry(date: Date(), prayerTimes: samplePrayerTimes, dataSource: .sample)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (PrayerTimesEntry) -> Void) {
-        let (times, lastUpdated, source) = loadPrayerTimesForToday()
-        let entry = PrayerTimesEntry(
-            date: Date(),
-            prayerTimes: times,
-            lastUpdated: lastUpdated,
-            dataSource: source
-        )
-        completion(entry)
+        let now = Date()
+        let entry = makeEntry(at: now, from: loadSavedDays())
+
+        // The gallery may show example times. A widget in use never does.
+        if context.isPreview && entry.dataSource == .missing {
+            completion(PrayerTimesEntry(date: now, prayerTimes: samplePrayerTimes, dataSource: .sample))
+        } else {
+            completion(entry)
+        }
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<PrayerTimesEntry>) -> Void) {
-        let (times, lastUpdated, source) = loadPrayerTimesForToday()
+        let now = Date()
+        let savedDays = loadSavedDays()
+        let today = prayerCalendar.startOfDay(for: now)
         var entries: [PrayerTimesEntry] = []
 
-        let calendar = Calendar.current
-        let currentDate = Date()
+        for offset in 0..<Self.daysAhead {
+            guard let dayStart = prayerCalendar.date(byAdding: .day, value: offset, to: today) else { continue }
 
-        // Create entries for every hour
-        for hourOffset in 0..<24 {
-            if let entryDate = calendar.date(byAdding: .hour, value: hourOffset, to: currentDate) {
-                let entry = PrayerTimesEntry(
-                    date: entryDate,
-                    prayerTimes: times,
-                    lastUpdated: lastUpdated,
-                    dataSource: source
-                )
-                entries.append(entry)
-            }
+            let first = makeEntry(at: max(now, dayStart), from: savedDays)
+            entries.append(first)
+
+            // One entry per prayer, so each dims at its own time.
+            let changes = first.prayerTimes.values
+                .compactMap { timeStringToDate($0, now: dayStart) }
+                .filter { $0 > first.date }
+                .sorted()
+            entries += changes.map { makeEntry(at: $0, from: savedDays) }
         }
 
-        // Refresh at midnight
-        let midnight = calendar.startOfDay(for: currentDate.addingTimeInterval(86400))
-        let timeline = Timeline(entries: entries, policy: .after(midnight))
-        completion(timeline)
+        let tomorrow = prayerCalendar.date(byAdding: .day, value: 1, to: today) ?? now.addingTimeInterval(86400)
+        completion(Timeline(entries: entries, policy: .after(tomorrow)))
     }
 
-    // ✅ Returns (prayerTimes, lastUpdated, dataSource)
-    private func loadPrayerTimesForToday() -> ([String: String], Date?, PrayerTimesEntry.DataSource) {
-        let suiteName = "group.com.rihlah.prayerTimesWidget"
-        // Year-agnostic key written by widgetBridge.ts; fall back to the legacy
-        // key so older app builds (which only wrote "prayerTimes2025") still work.
-        let key = "prayerTimesData"
-        let legacyKey = "prayerTimes2025"
-        let timestampKey = "lastUpdated"
+    private func makeEntry(at date: Date, from savedDays: [String: [String: String]]) -> PrayerTimesEntry {
+        guard let times = savedDays[dateKey(for: date)] else {
+            return PrayerTimesEntry(date: date, prayerTimes: [:], dataSource: .missing)
+        }
+        return PrayerTimesEntry(date: date, prayerTimes: times, dataSource: .live)
+    }
 
-        guard let userDefaults = UserDefaults(suiteName: suiteName) else {
-            print("❌ Cannot access shared UserDefaults")
-            return (samplePrayerTimes, nil, .error)
+    /// Saved prayer times, keyed by "D/M/YYYY".
+    private func loadSavedDays() -> [String: [String: String]] {
+        guard let userDefaults = UserDefaults(suiteName: Self.suiteName),
+              let json = userDefaults.string(forKey: Self.dataKey) ?? userDefaults.string(forKey: Self.legacyDataKey),
+              let days = try? JSONDecoder().decode([PrayerDay].self, from: Data(json.utf8)) else {
+            return [:]
         }
-        
-        // Get last updated timestamp
-        var lastUpdated: Date?
-        if let timestampString = userDefaults.string(forKey: timestampKey),
-           let timestamp = ISO8601DateFormatter().date(from: timestampString) {
-            lastUpdated = timestamp
-            print("✅ Last updated:", timestamp)
-        }
-        
-        guard let jsonString = userDefaults.string(forKey: key) ?? userDefaults.string(forKey: legacyKey),
-              let jsonData = jsonString.data(using: .utf8) else {
-            print("⚠️ No prayer data found, using sample")
-            return (samplePrayerTimes, lastUpdated, .sample)
-        }
-
-        do {
-            let prayerList = try JSONDecoder().decode([PrayerDay].self, from: jsonData)
-            let formatter = DateFormatter()
-            formatter.dateFormat = "d/M/yyyy"
-            let todayKey = formatter.string(from: Date())
-
-            if let todayData = prayerList.first(where: { $0.date == todayKey }) {
-                print("✅ Loaded prayer times for:", todayKey)
-                return (todayData.time.mapKeys { $0.capitalized }, lastUpdated, .live)
-            } else {
-                print("⚠️ No data for today:", todayKey)
-                return (samplePrayerTimes, lastUpdated, .sample)
-            }
-        } catch {
-            print("❌ JSON decode error:", error.localizedDescription)
-            return (samplePrayerTimes, lastUpdated, .error)
-        }
+        return Dictionary(
+            days.map { ($0.date, $0.time.mapKeys { $0.capitalized }) },
+            uniquingKeysWith: { _, latest in latest }
+        )
     }
 
     private var samplePrayerTimes: [String: String] {
@@ -132,6 +112,15 @@ extension Dictionary {
     }
 }
 
+/// Always Gregorian: the saved dates are, even when the phone's calendar is not.
+let prayerCalendar = Calendar(identifier: .gregorian)
+
+/// "D/M/YYYY", the format widgetBridge.ts saves.
+func dateKey(for date: Date) -> String {
+    let parts = prayerCalendar.dateComponents([.year, .month, .day], from: date)
+    return "\(parts.day ?? 0)/\(parts.month ?? 0)/\(parts.year ?? 0)"
+}
+
 func hasPrayerPassed(_ prayer: String, entry: PrayerTimesEntry) -> Bool {
     guard let timeString = entry.prayerTimes[prayer],
           let date = timeStringToDate(timeString, now: entry.date) else {
@@ -141,23 +130,46 @@ func hasPrayerPassed(_ prayer: String, entry: PrayerTimesEntry) -> Bool {
 }
 
 func timeStringToDate(_ time: String, now: Date) -> Date? {
-    let calendar = Calendar.current
-    var components = calendar.dateComponents([.year, .month, .day], from: now)
+    var components = prayerCalendar.dateComponents([.year, .month, .day], from: now)
     let parts = time.split(separator: ":").compactMap { Int($0) }
     if parts.count == 2 {
         components.hour = parts[0]
         components.minute = parts[1]
-        return calendar.date(from: components)
+        return prayerCalendar.date(from: components)
     }
     return nil
 }
 
-// MARK: - 🆕 Standardized Lock Screen Component
+// MARK: - Missing Data
+/// Shown instead of times when nothing is saved for the day.
+struct OpenAppPrompt: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 13, weight: .semibold))
+                .accessibilityHidden(true)
+            Text("Open Rihlah to update prayer times")
+                .font(.system(size: 13, weight: .semibold))
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - Standardized Lock Screen Component
 struct LockScreenPrayerTimesView: View {
     let entry: PrayerTimesEntry
     let prayers: [String]
     
     var body: some View {
+        if entry.dataSource == .missing {
+            OpenAppPrompt()
+        } else {
+            prayerList
+        }
+    }
+
+    private var prayerList: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(prayers, id: \.self) { prayer in
                 let time = entry.prayerTimes[prayer] ?? "--:--"
@@ -177,21 +189,6 @@ struct LockScreenPrayerTimesView: View {
                 }
                 .opacity(isPast ? 0.6 : 1.0)
             }
-            
-            // ✅ Data freshness indicator (only show if data is old)
-            if let lastUpdated = entry.lastUpdated {
-                let hoursSinceUpdate = Date().timeIntervalSince(lastUpdated) / 3600
-                if hoursSinceUpdate > 24 {
-                    HStack(spacing: 2) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 8))
-                        Text("Stale")
-                            .font(.system(size: 8, weight: .medium))
-                    }
-                    .foregroundColor(.orange)
-                    .padding(.top, 2)
-                }
-            }
         }
     }
 }
@@ -203,43 +200,40 @@ struct PrayerTimesWidgetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // ✅ Header with data source indicator
-            HStack {
-                Text("Prayer Times")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                
-                Spacer()
-                
-                if entry.dataSource == .sample {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 10))
-                        .foregroundColor(.orange)
-                }
-            }
-            
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                ForEach(["Subuh", "Syuruk", "Zohor", "Asar", "Maghrib", "Isyak"], id: \.self) { prayer in
-                    let time = entry.prayerTimes[prayer] ?? "--:--"
-                    let isPast = hasPrayerPassed(prayer, entry: entry)
+            Text("Prayer Times")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(prayer)
-                            .font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                            .foregroundStyle(isPast ? .secondary : .primary)
-
-                        Text(time)
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(isPast ? .secondary : .primary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opacity(isPast ? 0.5 : 1.0)
-                }
+            if entry.dataSource == .missing {
+                OpenAppPrompt()
+            } else {
+                prayerGrid
             }
         }
         .padding(12)
+    }
+
+    private var prayerGrid: some View {
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+            ForEach(["Subuh", "Syuruk", "Zohor", "Asar", "Maghrib", "Isyak"], id: \.self) { prayer in
+                let time = entry.prayerTimes[prayer] ?? "--:--"
+                let isPast = hasPrayerPassed(prayer, entry: entry)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(prayer)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .foregroundStyle(isPast ? .secondary : .primary)
+
+                    Text(time)
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(isPast ? .secondary : .primary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .opacity(isPast ? 0.5 : 1.0)
+            }
+        }
     }
 }
 

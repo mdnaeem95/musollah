@@ -1,6 +1,7 @@
 // utils/widgetBridge.ts
 import { Platform } from 'react-native';
 import SharedGroupPreferences from 'react-native-shared-group-preferences';
+import { PrayerLiveActivity } from '../modules/prayer-live-activity';
 import type { NormalizedPrayerTimes } from '../api/services/prayer/types';
 import { createLogger } from '../services/logging/logger';
 
@@ -32,7 +33,7 @@ export interface DailyPrayerData extends NormalizedPrayerTimes {
 
 /**
  * Updates iOS widget with prayer times data
- * Widget will automatically reload when shared data changes
+ * and asks iOS to redraw it. iOS does not notice new shared data by itself.
  * 
  * @param prayerTimesData - Array of daily prayer times in normalized format
  */
@@ -116,8 +117,7 @@ export async function updatePrayerTimesWidget(prayerTimesData: DailyPrayerData[]
       lastDate: widgetData[widgetData.length - 1]?.date,
     });
     
-    // Note: Widget will auto-reload based on its timeline configuration
-    
+    PrayerLiveActivity.reloadWidgets();
   } catch (error) {
     logger.error('Failed to update widget', error as Error);
     // Don't throw - widget failure shouldn't crash app
