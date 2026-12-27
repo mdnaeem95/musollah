@@ -1,5 +1,6 @@
 import ExpoModulesCore
 import ActivityKit
+import WidgetKit
 
 // MARK: - Activity Attributes
 //
@@ -40,6 +41,11 @@ public class PrayerLiveActivityModule: Module {
         return ActivityAuthorizationInfo().areActivitiesEnabled
       }
       return false
+    }
+
+    // Ask iOS to redraw the home and lock screen widgets with the latest data.
+    Function("reloadWidgets") { () -> Void in
+      WidgetCenter.shared.reloadAllTimelines()
     }
 
     // Start (replacing any existing) the prayer Live Activity. Returns its id.

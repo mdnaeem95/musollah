@@ -16,7 +16,6 @@
  */
 
 import { useEffect, useRef } from 'react';
-import { Platform } from 'react-native';
 import { useQueryClient } from '@tanstack/react-query';
 import mobileAds from 'react-native-google-mobile-ads';
 import { 
@@ -29,9 +28,7 @@ import { initializeAuthListener } from '../../stores/useAuthStore';
 import { cache } from '../../api/client/storage';
 import { fetchSurahs } from '../../api/services/quran';
 import { QURAN_QUERY_KEYS } from '../../api/services/quran';
-import { updatePrayerTimesWidget } from '../../utils/widgetBridge';
-import { CACHE_KEYS } from '../../constants/prayer.constants';
-import { fetchMonthlyPrayerTimesFromFirebase } from '../../api/services/prayer';
+import { syncPrayerWidget } from '../../services/widget/syncPrayerWidget';
 import { createLogger } from '../../services/logging/logger';
 
 // Category-specific logger
@@ -267,89 +264,11 @@ export const useLazyInit = (isReady: boolean) => {
   // Task 5: Update iOS Widget
   // ==========================================================================
   const updateIOSWidget = async () => {
-    if (Platform.OS !== 'ios') {
-      logger.debug('Skipping widget update (not iOS)', { 
-        platform: Platform.OS 
-      });
-      return;
-    }
-
     logger.time('ios-widget-update');
-    
+
     try {
-      logger.info('Updating iOS prayer times widget...');
-
-      const now = new Date();
-      const currentMonth = now.getMonth() + 1; // 1-12
-      const currentYear = now.getFullYear();
-
-      logger.debug('Widget update parameters', {
-        year: currentYear,
-        month: currentMonth,
-        monthName: now.toLocaleString('default', { month: 'long' }),
-      });
-
-      // Step 1: Check MMKV cache
-      const cacheKey = `${CACHE_KEYS.MONTHLY_TIMES}_${currentYear}_${currentMonth}`;
-      const cachedData = cache.get(cacheKey);
-
-      if (cachedData && Array.isArray(cachedData) && cachedData.length > 0) {
-        logger.success('Using cached monthly times for widget', {
-          source: 'MMKV',
-          cacheKey,
-          dayCount: cachedData.length,
-          firstDay: cachedData[0]?.date,
-          lastDay: cachedData[cachedData.length - 1]?.date,
-        });
-        
-        // Debug: Validate data format
-        if (cachedData[0]) {
-          logger.debug('Cached data sample', {
-            date: cachedData[0].date,
-            dateType: typeof cachedData[0].date,
-            hasSubuh: !!cachedData[0].subuh,
-            hasSyuruk: !!cachedData[0].syuruk,
-            prayerKeys: Object.keys(cachedData[0]),
-          });
-        }
-        
-        await updatePrayerTimesWidget(cachedData);
-        logger.success('Widget updated successfully (from cache)');
-        logger.timeEnd('ios-widget-update');
-        return;
-      }
-
-      // Step 2: Fetch from Firebase
-      logger.debug('Fetching monthly prayer times from Firebase');
-      const monthlyData = await fetchMonthlyPrayerTimesFromFirebase(currentYear, currentMonth);
-      
-      if (monthlyData && monthlyData.length > 0) {
-        logger.success('Monthly prayer times fetched', {
-          source: 'Firebase',
-          dayCount: monthlyData.length,
-          firstDay: monthlyData[0]?.date,
-          lastDay: monthlyData[monthlyData.length - 1]?.date,
-        });
-
-        // Update widget with fresh data
-        await updatePrayerTimesWidget(monthlyData);
-        
-        // Cache for 30 days
-        cache.set(cacheKey, monthlyData, 86400000 * 30);
-        logger.debug('Cached monthly times', {
-          cacheKey,
-          ttl: '30 days',
-        });
-        
-        logger.success('Widget updated successfully (from network)');
-        logger.timeEnd('ios-widget-update');
-      } else {
-        logger.warn('No monthly data returned from Firebase', {
-          year: currentYear,
-          month: currentMonth,
-        });
-        logger.timeEnd('ios-widget-update');
-      }
+      await syncPrayerWidget();
+      logger.timeEnd('ios-widget-update');
     } catch (err) {
       logger.error('Widget update failed (non-critical)', err, {
         willContinue: 'yes',

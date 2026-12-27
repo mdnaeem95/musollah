@@ -304,6 +304,51 @@ export async function fetchMonthlyPrayerTimesFromFirebase(
 // PRAYER LOGS QUERIES
 // ============================================================================
 
+/** Firestore allows at most 30 values in one `in` filter. */
+const MAX_IN_VALUES = 30;
+
+/**
+ * Official prayer times for specific dates in one year. Reads only those
+ * documents, unlike fetchMonthlyPrayerTimesFromFirebase, which reads the year.
+ *
+ * @param year - Year of the collection to read
+ * @param dateKeys - Dates as stored, D/M/YYYY
+ * @returns Days found, in the order asked for. Missing dates are left out.
+ */
+export async function fetchPrayerTimesForDates(
+  year: number,
+  dateKeys: string[]
+): Promise<DailyPrayerTime[]> {
+  const timesRef = collection(db, getPrayerTimesCollection(year));
+  const chunks: string[][] = [];
+  for (let i = 0; i < dateKeys.length; i += MAX_IN_VALUES) {
+    chunks.push(dateKeys.slice(i, i + MAX_IN_VALUES));
+  }
+
+  const snapshots = await Promise.all(
+    chunks.map((chunk) => getDocs(query(timesRef, where('date', 'in', chunk))))
+  );
+
+  const byDate = new Map<string, DailyPrayerTime>();
+  for (const snapshot of snapshots) {
+    for (const document of snapshot.docs) {
+      const { date, time } = document.data();
+      byDate.set(date, {
+        date,
+        subuh: time?.subuh || '',
+        syuruk: time?.syuruk || '',
+        zohor: time?.zohor || '',
+        asar: time?.asar || '',
+        maghrib: time?.maghrib || '',
+        isyak: time?.isyak || '',
+        source: 'firebase',
+      });
+    }
+  }
+
+  return dateKeys.flatMap((key) => byDate.get(key) ?? []);
+}
+
 /**
  * Fetch prayer log for a specific user and date
  * 

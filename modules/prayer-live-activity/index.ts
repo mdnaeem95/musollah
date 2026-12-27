@@ -13,6 +13,8 @@ interface NativePrayerLiveActivity {
   start(nextPrayer: string, prayerTimeEpoch: number, clockLabel: string): Promise<string | null>;
   update(nextPrayer: string, prayerTimeEpoch: number, clockLabel: string): Promise<void>;
   end(): Promise<void>;
+  /** Missing from older native builds. */
+  reloadWidgets?(): void;
 }
 
 const native = requireOptionalNativeModule<NativePrayerLiveActivity>('PrayerLiveActivity');
@@ -35,6 +37,11 @@ export const PrayerLiveActivity = {
   /** Update the running activity — e.g. advance to the next prayer. */
   async update(nextPrayer: string, prayerTimeEpoch: number, clockLabel: string): Promise<void> {
     await native?.update(nextPrayer, prayerTimeEpoch, clockLabel);
+  },
+
+  /** Redraw the home and lock screen widgets. No-op where unsupported. */
+  reloadWidgets(): void {
+    native?.reloadWidgets?.();
   },
 
   /** End any running prayer activity. */
