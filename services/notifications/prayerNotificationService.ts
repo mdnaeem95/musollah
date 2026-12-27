@@ -8,7 +8,7 @@
  * - 5-day lookahead scheduling
  * - Reminder + Adhan notifications
  * - Firebase (MUIS official) + Aladhan (fallback)
- * - Smart rescheduling (only when needed)
+ * - One run at a time, and the latest request wins
  * - Per-prayer muting support
  * 
  * @version 2.0
@@ -17,7 +17,7 @@
 
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
-import { addDays, format, startOfDay } from 'date-fns';
+import { addDays, format, parseISO, startOfDay } from 'date-fns';
 import { defaultStorage } from '../../api/client/storage';
 import { fetchPrayerTimesByDateFromAladhan } from '../../api/services/prayer/api/aladhan';
 import { fetchDailyPrayerTimeFromFirebase } from '../../api/services/prayer/api/firebase';
@@ -54,6 +54,8 @@ interface LocationCoords {
   latitude: number;
   longitude: number;
 }
+
+const SINGAPORE: LocationCoords = { latitude: 1.3521, longitude: 103.8198 };
 
 // ============================================================================
 // HELPER FUNCTIONS
@@ -200,8 +202,10 @@ class PrayerNotificationService {
   private readonly METADATA_STORAGE_KEY = 'notification_metadata';
   private readonly DAYS_TO_SCHEDULE = 5;
   
-  // ✅ ADD: Scheduling lock to prevent concurrent calls
-  private isScheduling = false;
+  /** Tail of the work queue. Every run rewrites the same alerts, so none may overlap. */
+  private queue: Promise<void> = Promise.resolve();
+  /** The newest request. Older runs stop once they are no longer it. */
+  private latestRequest = 0;
   
   constructor() {
     logger.info('Initializing Prayer Notification Service');
@@ -365,220 +369,115 @@ class PrayerNotificationService {
   }
 
   /**
-   * Check if notifications are already scheduled for upcoming days
+   * Run after any work in progress. If a newer request arrives first, this one
+   * is dropped; if it arrives midway, `isCurrent` turns false so the run can stop.
    */
-  private hasExistingNotifications(): boolean {
-    logger.debug('Checking for existing scheduled notifications...');
-    
-    const metadata = this.getMetadata();
-    if (!metadata) {
-      logger.debug('No metadata found, scheduling needed');
-      return false;
-    }
-
-    const today = format(new Date(), 'yyyy-MM-dd');
-    const scheduledDates = metadata.scheduledDates || [];
-    
-    // Check if we have at least 3 future days scheduled
-    const futureDates = scheduledDates.filter(date => date >= today);
-    const hasEnoughScheduled = futureDates.length >= 3;
-
-    logger.info('Existing notifications check', {
-      totalScheduled: scheduledDates.length,
-      futureDates: futureDates.length,
-      hasEnough: hasEnoughScheduled,
-      dates: futureDates,
-      lastScheduled: metadata.lastScheduledDate,
-      totalCount: metadata.scheduledCount,
-    });
-
-    return hasEnoughScheduled;
+  private enqueue(run: (isCurrent: () => boolean) => Promise<void>): Promise<void> {
+    const request = ++this.latestRequest;
+    const isCurrent = () => request === this.latestRequest;
+    const result = this.queue.then(() => (isCurrent() ? run(isCurrent) : undefined));
+    this.queue = result.catch(() => undefined);
+    return result;
   }
 
   /**
-   * Schedule prayer notifications for the next 5 days
-   * 
-   * @param prayerData - Today's prayer times (already normalized)
-   * @param reminderMinutes - Minutes before prayer to send reminder
-   * @param mutedPrayers - Prayers to skip notifications for
-   * @param selectedAdhan - Adhan sound to use
-   * @param userLocation - User's location for fetching future prayer times
+   * Replace all prayer alerts with new ones for the next few days.
+   *
+   * Safe to call at any time, including while an earlier call is running.
+   *
+   * @param prayerData - Prayer times already on screen, normalized
+   * @param config - The user's notification preferences
+   * @param userLocation - Only used if the official times cannot be loaded
    */
-  async schedulePrayerNotifications(
+  schedulePrayerNotifications(
     prayerData: NormalizedPrayerTimes,
     config: ScheduleConfig,
     userLocation?: LocationCoords
   ): Promise<void> {
-    const { reminderMinutes, mutedPrayers, selectedAdhan } = config;
-    logger.time('schedule-notifications');
-    logger.info('Starting notification scheduling', {
-      daysToSchedule: this.DAYS_TO_SCHEDULE,
-      reminderMinutes,
-      mutedCount: mutedPrayers.length,
-      mutedPrayers,
-      selectedAdhan,
-      silentPrayers: config.silentPrayers,
-      quietHours: config.quietHours.enabled,
-      hasLocation: !!userLocation,
-    });
-
-    // Check the scheduling lock FIRST (prevents concurrent calls). This guard runs
-    // BEFORE the try/finally so its early return does NOT release a lock held by the
-    // call that is currently in flight.
-    if (this.isScheduling) {
-      logger.warn('Scheduling already in progress, blocking duplicate call');
-      logger.timeEnd('schedule-notifications');
-      return;
-    }
-
-    // Acquire the lock, then run the body in try/finally so EVERY exit path
-    // (including the early returns below) releases it. Previously the early returns
-    // left isScheduling=true forever, silently blocking all later reschedules.
-    this.isScheduling = true;
-    logger.debug('Scheduling lock acquired');
-
-    try {
-      // Step 1: Check if already scheduled
-      if (this.hasExistingNotifications()) {
-        logger.success('Notifications already scheduled, skipping');
-        return;
-      }
-
-      // Step 2: Check permissions
-      logger.debug('Verifying notification permissions...');
+    return this.enqueue(async (isCurrent) => {
       const hasPermission = await this.requestPermissions();
       if (!hasPermission) {
         logger.warn('No notification permissions, skipping scheduling');
         return;
       }
 
-      // Step 3: Cancel existing notifications
-      logger.debug('Cancelling existing notifications...');
-      await this.cancelAllNotifications();
+      // Load every day before touching the current alerts, so they still go off
+      // if the app is closed while loading.
+      const { days, failedDates } = await this.loadDays(prayerData, userLocation);
+      if (!isCurrent()) return;
 
-      const scheduledNotifications: ScheduledNotification[] = [];
+      // A day that could not be loaded keeps the alerts it already has.
+      const kept = this.getScheduledNotifications().filter(
+        (n) => failedDates.includes(n.date) && !config.mutedPrayers.includes(n.prayerName)
+      );
+      const keptIds = new Set(kept.map((n) => n.id));
+
+      await this.clearAlerts(
+        (n) => keptIds.has(n.identifier) || n.content.data?.type === 'snooze'
+      );
+
+      const scheduled: ScheduledNotification[] = [...kept];
       const scheduledDates: string[] = [];
+      // Upper bound: every unmuted prayer with both a reminder and an at-time alert.
+      const perDayMax = (LOGGABLE_PRAYERS.length - config.mutedPrayers.length) * 2;
 
-      // Default to Singapore coordinates if location not provided
-      const location = userLocation || {
-        latitude: 1.3521,
-        longitude: 103.8198
-      };
+      for (const { date, times } of days) {
+        // A newer request will clear these and start again.
+        if (!isCurrent()) return;
 
-      if (!userLocation) {
-        logger.warn('No user location provided, using default Singapore coordinates', {
-          latitude: location.latitude,
-          longitude: location.longitude,
-        });
+        // Stop before a day that could pass iOS's limit, which drops alerts silently.
+        if (scheduled.length + perDayMax > MAX_SCHEDULED_NOTIFICATIONS) break;
+
+        scheduled.push(...(await this.scheduleDayNotifications(times, config, date)));
+        scheduledDates.push(date);
       }
 
-      logger.info(`Scheduling notifications for ${this.DAYS_TO_SCHEDULE} days`, {
-        startDate: format(new Date(), 'yyyy-MM-dd'),
-        location,
-      });
-
-      // Step 4: Schedule for each day
-      for (let i = 0; i < this.DAYS_TO_SCHEDULE; i++) {
-        const targetDate = addDays(startOfDay(new Date()), i);
-        const dateStr = format(targetDate, 'yyyy-MM-dd');
-
-        // Stay under iOS's 64-pending cap: stop before scheduling a day that
-        // would push us over, so earlier days are never silently dropped. Upper
-        // bound = every non-muted prayer with both a reminder and an at-time alert.
-        const perDayMax = (LOGGABLE_PRAYERS.length - mutedPrayers.length) * 2;
-        if (scheduledNotifications.length + perDayMax > MAX_SCHEDULED_NOTIFICATIONS) {
-          logger.warn('Approaching notification cap; stopping early', {
-            scheduled: scheduledNotifications.length,
-            perDayMax,
-            cap: MAX_SCHEDULED_NOTIFICATIONS,
-            daysScheduled: i,
-          });
-          break;
-        }
-
-        try {
-          logger.debug(`Processing day ${i + 1}/${this.DAYS_TO_SCHEDULE}`, {
-            date: dateStr,
-            isToday: i === 0,
-          });
-
-          let dayPrayerData: NormalizedPrayerTimes;
-
-          if (i === 0) {
-            // Use today's data (already provided)
-            dayPrayerData = prayerData;
-            logger.debug('Using provided prayer data for today');
-          } else {
-            // Fetch future days
-            logger.debug(`Fetching prayer times for future date`, { date: dateStr });
-            dayPrayerData = await fetchPrayerTimesForDate(
-              location.latitude,
-              location.longitude,
-              targetDate
-            );
-          }
-
-          // Schedule notifications for this day
-          const dayNotifications = await this.scheduleDayNotifications(
-            dayPrayerData,
-            config,
-            dateStr
-          );
-
-          scheduledNotifications.push(...dayNotifications);
-          scheduledDates.push(dateStr);
-
-          logger.success(`Scheduled notifications for ${dateStr}`, {
-            date: dateStr,
-            dayNumber: i + 1,
-            notificationCount: dayNotifications.length,
-            reminderCount: dayNotifications.filter(n => n.type === 'reminder').length,
-            adhanCount: dayNotifications.filter(n => n.type === 'adhan').length,
-          });
-        } catch (error) {
-          logger.error(`Failed to schedule notifications for ${dateStr}`, error as Error, {
-            date: dateStr,
-            dayNumber: i + 1,
-          });
-        }
-      }
-
-      // Step 5: Save metadata
-      const metadata: NotificationMetadata = {
+      this.saveScheduledNotifications(scheduled);
+      this.saveMetadata({
         lastScheduledDate: format(new Date(), 'yyyy-MM-dd'),
         scheduledDates,
-        scheduledCount: scheduledNotifications.length,
+        scheduledCount: scheduled.length,
         lastUpdated: Date.now(),
-      };
-
-      logger.debug('Saving notification metadata...', {
-        totalNotifications: scheduledNotifications.length,
-        daysScheduled: scheduledDates.length,
       });
 
-      this.saveScheduledNotifications(scheduledNotifications);
-      this.saveMetadata(metadata);
-      
       logger.success('Notification scheduling complete', {
-        totalNotifications: scheduledNotifications.length,
-        daysScheduled: scheduledDates.length,
+        totalNotifications: scheduled.length,
         dates: scheduledDates,
-        reminderCount: scheduledNotifications.filter(n => n.type === 'reminder').length,
-        adhanCount: scheduledNotifications.filter(n => n.type === 'adhan').length,
       });
-    } catch (error) {
-      logger.error('Error scheduling notifications', error as Error, {
-        reminderMinutes,
-        mutedCount: mutedPrayers.length,
-        selectedAdhan,
-      });
-      throw error;
-    } finally {
-      // Release the lock on EVERY exit path (success, early return, or error).
-      this.isScheduling = false;
-      logger.debug('Scheduling lock released');
-      logger.timeEnd('schedule-notifications');
+    });
+  }
+
+  /** Prayer times from today onwards, and the dates that could not be loaded. */
+  private async loadDays(
+    prayerData: NormalizedPrayerTimes,
+    userLocation?: LocationCoords
+  ): Promise<{
+    days: { date: string; times: NormalizedPrayerTimes }[];
+    failedDates: string[];
+  }> {
+    const { latitude, longitude } = userLocation ?? SINGAPORE;
+    const today = startOfDay(new Date());
+    const days: { date: string; times: NormalizedPrayerTimes }[] = [];
+    const failedDates: string[] = [];
+
+    for (let i = 0; i < this.DAYS_TO_SCHEDULE; i++) {
+      const target = addDays(today, i);
+      const date = format(target, 'yyyy-MM-dd');
+
+      try {
+        // The screen may be showing tomorrow, so match by date, not position.
+        const times =
+          prayerData.date === date
+            ? prayerData
+            : await fetchPrayerTimesForDate(latitude, longitude, target);
+        days.push({ date, times });
+      } catch (error) {
+        logger.error('Failed to load prayer times for alerts', error as Error, { date });
+        failedDates.push(date);
+      }
     }
+
+    return { days, failedDates };
   }
 
   /**
@@ -618,7 +517,9 @@ class PrayerNotificationService {
 
       // Parse prayer time
       const [hours, minutes] = prayerTimeStr.split(':').map(Number);
-      const prayerTime = new Date(dateStr);
+      // parseISO reads the date as local. new Date() reads it as UTC, which is
+      // the day before in the Americas.
+      const prayerTime = parseISO(dateStr);
       prayerTime.setHours(hours, minutes, 0, 0);
 
       // Skip if prayer time has passed
@@ -829,30 +730,30 @@ class PrayerNotificationService {
   }
 
   /**
-   * Cancel all scheduled notifications
+   * Cancel every alert, stopping any scheduling in progress
    */
-  async cancelAllNotifications(): Promise<void> {
-    logger.time('cancel-notifications');
-    logger.info('Cancelling all scheduled notifications');
+  cancelAllNotifications(): Promise<void> {
+    return this.enqueue(() => this.clearAlerts());
+  }
 
-    try {
-      const beforeCount = await Notifications.getAllScheduledNotificationsAsync();
-      
+  /** Only call from inside the queue. */
+  private async clearAlerts(
+    keep?: (notification: Notifications.NotificationRequest) => boolean
+  ): Promise<void> {
+    const pending = keep ? await Notifications.getAllScheduledNotificationsAsync() : [];
+
+    if (keep && pending.some(keep)) {
+      for (const notification of pending) {
+        if (!keep(notification)) {
+          await Notifications.cancelScheduledNotificationAsync(notification.identifier);
+        }
+      }
+    } else {
       await Notifications.cancelAllScheduledNotificationsAsync();
-      defaultStorage.delete(this.NOTIFICATION_STORAGE_KEY);
-      defaultStorage.delete(this.METADATA_STORAGE_KEY);
-      
-      // ❌ REMOVED: Don't touch scheduling lock here - only schedulePrayerNotifications should manage it
-      
-      logger.success('All notifications cancelled', {
-        cancelledCount: beforeCount.length,
-        storageCleared: true,
-      });
-      logger.timeEnd('cancel-notifications');
-    } catch (error) {
-      logger.error('Error cancelling notifications', error as Error);
-      logger.timeEnd('cancel-notifications');
     }
+
+    defaultStorage.delete(this.NOTIFICATION_STORAGE_KEY);
+    defaultStorage.delete(this.METADATA_STORAGE_KEY);
   }
 
   /**

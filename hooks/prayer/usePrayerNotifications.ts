@@ -52,9 +52,13 @@ export const usePrayerNotifications = (prayerData: NormalizedPrayerTimes | null)
 
     logger.info(`Scheduling notifications for ${selectedDate}`);
 
-    // Skip if all muted
+    // Everything muted: clear what was scheduled before the last prayer was muted.
     if (mutedNotifications.length === 5) {
       logger.debug('All notifications muted');
+      lastScheduledRef.current = null;
+      prayerNotificationService.cancelAllNotifications().catch((e) =>
+        logger.error('Failed to cancel notifications', e as Error)
+      );
       return;
     }
 
@@ -89,9 +93,6 @@ export const usePrayerNotifications = (prayerData: NormalizedPrayerTimes | null)
       }
 
       try {
-        logger.debug('Cancelling existing notifications...');
-        await prayerNotificationService.cancelAllNotifications();
-        
         // Validate muted prayers
         const validMutedPrayers = mutedNotifications.filter(
           (name): name is LoggablePrayerName => 
@@ -99,7 +100,7 @@ export const usePrayerNotifications = (prayerData: NormalizedPrayerTimes | null)
         );
         
         logger.info('Scheduling notifications for next 5 days');
-        // prayerData is already NormalizedPrayerTimes (lowercase keys).
+        // Replaces the existing alerts itself, once the new times are loaded.
         await prayerNotificationService.schedulePrayerNotifications(prayerData, {
           reminderMinutes: reminderInterval,
           mutedPrayers: validMutedPrayers as any,
