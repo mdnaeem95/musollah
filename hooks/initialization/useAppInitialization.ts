@@ -14,13 +14,14 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { format } from 'date-fns';
 import { useFonts } from 'expo-font';
 import { Outfit_300Light, Outfit_400Regular, Outfit_500Medium, Outfit_600SemiBold, Outfit_700Bold } from '@expo-google-fonts/outfit';
 import { Amiri_400Regular } from '@expo-google-fonts/amiri';
 import { cache } from '../../api/client/storage';
 import { useLocationStore } from '../../stores/useLocationStore';
 import { FontAwesome } from '@expo/vector-icons';
-import { DEFAULT_LOCATION, fetchDailyPrayerTimeFromFirebase, prayerTimeKeys } from '../../api/services/prayer';
+import { DEFAULT_LOCATION, fetchDailyPrayerTimeFromFirebase, normalizeFirebaseTime, prayerTimeKeys } from '../../api/services/prayer';
 
 // ✅ Import structured logging
 import { createLogger } from '../../services/logging/logger';
@@ -187,7 +188,7 @@ export const useAppInit = (): InitState => {
       try {
         logger.info('Prefetching prayer times...');
 
-        const today = new Date().toISOString().split('T')[0]; // yyyy-MM-dd
+        const today = format(new Date(), 'yyyy-MM-dd'); // the user's date, not UTC
         const location = userLocation?.coords || DEFAULT_LOCATION;
         
         // Query key
@@ -197,7 +198,7 @@ export const useAppInit = (): InitState => {
         });
         
         // Check MMKV cache first
-        const cacheKey = `prayer_times_${today}`;
+        const cacheKey = `prayer_times_normalized_${today}`;
         const cached = cache.get(cacheKey);
 
         if (cached) {
@@ -221,7 +222,9 @@ export const useAppInit = (): InitState => {
           },
         });
         
-        const prayerData = await fetchDailyPrayerTimeFromFirebase(today);
+        const firebaseData = await fetchDailyPrayerTimeFromFirebase(today);
+        // Same shape as useTodayPrayerTimes, which shares this query key.
+        const prayerData = firebaseData && normalizeFirebaseTime(firebaseData);
         
         if (prayerData) {
           logger.success('Prayer times fetched successfully', {
