@@ -14,9 +14,13 @@
 import { useState, useEffect } from 'react';
 import { Alert } from 'react-native';
 import { useRouter } from 'expo-router';
-import { deleteUser } from '@react-native-firebase/auth';
-import { deleteDoc, doc } from '@react-native-firebase/firestore';
-import { db } from '../../api/client/firebase';
+import { useQueryClient } from '@tanstack/react-query';
+import Toast from 'react-native-toast-message';
+import {
+  deleteAccount,
+  getDeleteAccountMessage,
+  sendOwnPasswordReset,
+} from '../../api/services/user/deleteAccount';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { useUserProfile, useUpdateUserProfile } from '../../api/services/user/profile';
 
@@ -34,13 +38,18 @@ const logger = createLogger('Account Settings');
  */
 export function useAccountSettings() {
   const router = useRouter();
-  const { user, isAuthenticated, signOut } = useAuthStore();
+  const queryClient = useQueryClient();
+  const { user, isAuthenticated, signOut, setUser } = useAuthStore();
   const { data: profile, isLoading } = useUserProfile(user?.uid ?? null);
   const { mutate: updateProfile, isPending: isUpdating } = useUpdateUserProfile();
 
   const [isEditNameModalVisible, setEditNameModalVisible] = useState(false);
   const [isSignUpModalVisible, setSignUpModalVisible] = useState(false);
   const [newName, setNewName] = useState('');
+  const [isDeleteModalVisible, setDeleteModalVisible] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
 
   // ✅ Log hook initialization
   useEffect(() => {
@@ -182,103 +191,50 @@ export function useAccountSettings() {
   // DELETE ACCOUNT
   // ============================================================================
 
-  const handleDeleteAccount = () => {
-    logger.warn('Account deletion initiated', {
-      userId: user?.uid,
-    });
+  const openDeleteModal = () => {
+    setDeleteError(null);
+    setDeleteNotice(null);
+    setDeleteModalVisible(true);
+  };
 
-    Alert.alert(
-      'Delete Account',
-      'This action cannot be undone. All your data will be permanently deleted. Do you want to proceed?',
-      [
-        { 
-          text: 'Cancel', 
-          style: 'cancel',
-          onPress: () => {
-            logger.debug('Account deletion cancelled');
-          },
-        },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            logger.warn('User confirmed account deletion', {
-              userId: user?.uid,
-            });
+  const closeDeleteModal = () => setDeleteModalVisible(false);
 
-            logger.time('delete-account');
+  const handleDeleteAccount = async (password: string) => {
+    const userId = user?.uid;
+    setIsDeleting(true);
+    setDeleteError(null);
+    setDeleteNotice(null);
 
-            try {
-              if (!user?.uid) {
-                logger.error('No user ID for account deletion', new Error('Missing user ID'));
-                return;
-              }
+    try {
+      await deleteAccount(password);
 
-              // ============================================
-              // Step 1: Delete Firestore document
-              // ============================================
-              logger.debug('Deleting Firestore user document...', {
-                userId: user.uid,
-              });
-              
-              const userDocRef = doc(db, 'users', user.uid);
-              await deleteDoc(userDocRef);
-              
-              logger.success('Firestore document deleted');
+      // The login is gone, so there is nothing to sign out of: clear local state.
+      setDeleteModalVisible(false);
+      setUser(null);
+      if (userId) {
+        queryClient.removeQueries({ predicate: ({ queryKey }) => queryKey.includes(userId) });
+      }
+      router.replace('/');
+      Toast.show({ type: 'success', text1: 'Your account has been deleted' });
+    } catch (error) {
+      logger.error('Failed to delete account', error as Error);
+      setDeleteError(getDeleteAccountMessage(error));
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
-              // ============================================
-              // Step 2: Delete Firebase Auth user
-              // ============================================
-              logger.debug('Deleting Firebase Auth user...');
-              
-              const authUser = useAuthStore.getState().user;
-              if (authUser) {
-                await deleteUser(authUser as any);
-                logger.success('Firebase Auth user deleted');
-              } else {
-                logger.warn('No auth user found for deletion');
-              }
+  const handleForgotPassword = async () => {
+    setDeleteError(null);
+    setDeleteNotice(null);
 
-              // ============================================
-              // Step 3: Sign out and cleanup
-              // ============================================
-              logger.debug('Signing out and cleaning up...');
-              
-              signOut();
-              router.replace('/');
-              
-              logger.timeEnd('delete-account');
-              logger.success('Account deleted successfully', {
-                userId: user.uid,
-              });
-              
-              Alert.alert('Account deleted successfully');
-            } catch (error: any) {
-              logger.timeEnd('delete-account');
-              
-              // Handle re-authentication required error
-              if (error.code === 'auth/requires-recent-login') {
-                logger.warn('Re-authentication required for account deletion', {
-                  errorCode: error.code,
-                });
-                
-                Alert.alert(
-                  'Re-authentication Required',
-                  'For security reasons, please sign in again before deleting your account.'
-                );
-              } else {
-                logger.error('Failed to delete account', error as Error, {
-                  userId: user?.uid,
-                  errorCode: error.code,
-                });
-                
-                Alert.alert('Error', 'Failed to delete account. Please try again.');
-              }
-            }
-          },
-        },
-      ]
-    );
+    try {
+      const email = await sendOwnPasswordReset();
+      setDeleteNotice(`We sent a reset link to ${email}. Set a new password, then enter it here.`);
+    } catch (error) {
+      logger.error('Failed to send password reset', error as Error);
+      setDeleteError('The reset email could not be sent. Please try again.');
+    }
   };
 
   return {
@@ -291,6 +247,10 @@ export function useAccountSettings() {
     isEditNameModalVisible,
     isSignUpModalVisible,
     newName,
+    isDeleteModalVisible,
+    isDeleting,
+    deleteError,
+    deleteNotice,
 
     // Actions
     setNewName,
@@ -298,7 +258,10 @@ export function useAccountSettings() {
     closeEditNameModal,
     handleSaveName,
     handleSignOut,
+    openDeleteModal,
+    closeDeleteModal,
     handleDeleteAccount,
+    handleForgotPassword,
     setSignUpModalVisible,
   };
 }

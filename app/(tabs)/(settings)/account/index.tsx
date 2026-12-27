@@ -17,6 +17,7 @@ import * as Haptics from 'expo-haptics';
 import { useTheme } from '../../../../context/ThemeContext';
 import { useAccent } from '../../../../hooks/useAccent';
 import SignInModal from '../../../../components/SignInModal';
+import DeleteAccountModal from '../../../../components/settings/DeleteAccountModal';
 import { useAccountSettings } from '../../../../hooks/settings/useAccountSettings';
 import { calculateContrastColor, enter } from '../../../../utils';
 
@@ -41,7 +42,14 @@ const AccountSettings = () => {
     closeEditNameModal,
     handleSaveName,
     handleSignOut,
+    isDeleteModalVisible,
+    isDeleting,
+    deleteError,
+    deleteNotice,
+    openDeleteModal,
+    closeDeleteModal,
     handleDeleteAccount,
+    handleForgotPassword,
     setSignUpModalVisible,
   } = useAccountSettings();
 
@@ -165,7 +173,7 @@ const AccountSettings = () => {
               <TouchableOpacity
                 onPress={() => {
                   Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
-                  handleDeleteAccount();
+                  openDeleteModal();
                 }}
                 style={[styles.actionButton, { backgroundColor: theme.colors.secondary }]}
                 activeOpacity={0.7}
@@ -331,6 +339,16 @@ const AccountSettings = () => {
           </View>
         </BlurView>
       </Modal>
+
+      <DeleteAccountModal
+        visible={isDeleteModalVisible}
+        isDeleting={isDeleting}
+        error={deleteError}
+        notice={deleteNotice}
+        onDelete={handleDeleteAccount}
+        onForgotPassword={handleForgotPassword}
+        onClose={closeDeleteModal}
+      />
 
       {/* Sign In Modal */}
       <SignInModal
