@@ -30,6 +30,26 @@ function toArabicNumerals(n: number): string {
   return String(n).replace(/[0-9]/g, (d) => '٠١٢٣٤٥٦٧٨٩'[parseInt(d)]);
 }
 
+// The API puts the Bismillah inside ayah 1 of every surah except Al-Fatihah,
+// where it is the ayah itself, and At-Tawbah, which has none. Compare letters
+// only: the vowel marks differ between surahs, and so can their order.
+const ARABIC_MARKS = /[\u064B-\u065F\u0670\u06D6-\u06ED\uFEFF]/g;
+const BISMILLAH_LETTERS = '\u0628\u0633\u0645 \u0671\u0644\u0644\u0647 \u0671\u0644\u0631\u062D\u0645\u0646 \u0671\u0644\u0631\u062D\u064A\u0645';
+
+const isFirstAyah = (ayah: MushafAyah) => ayah.ayahNumber === 1;
+
+/** Surahs that open with a Bismillah that is not one of their own ayahs. */
+const hasOpeningBismillah = (surahNumber: number) => surahNumber !== 1 && surahNumber !== 9;
+
+/** Ayah text without the opening Bismillah, which is shown on its own line. */
+function ayahText(ayah: MushafAyah): string {
+  if (!isFirstAyah(ayah) || !hasOpeningBismillah(ayah.surahNumber)) return ayah.arabic;
+
+  const words = ayah.arabic.trim().split(/\s+/);
+  const opening = words.slice(0, 4).join(' ').replace(ARABIC_MARKS, '');
+  return opening === BISMILLAH_LETTERS && words.length > 4 ? words.slice(4).join(' ') : ayah.arabic;
+}
+
 function groupBySurah(ayahs: MushafAyah[]) {
   const groups: { surahNumber: number; ayahs: MushafAyah[] }[] = [];
   for (const ayah of ayahs) {
@@ -124,7 +144,7 @@ const ArabicBlock = React.memo(({
           <React.Fragment key={ayah.globalNumber}>
             {i > 0 ? <Text> </Text> : null}
             <Text style={{ color: isActive ? theme.accent : theme.textPrimary }}>
-              {ayah.arabic}
+              {ayahText(ayah)}
             </Text>
             <Text style={{ color: theme.accent }}>
               {'\u06DD' + toArabicNumerals(ayah.ayahNumber)}
@@ -251,12 +271,12 @@ const MushafPage = ({
         return (
           <View key={group.surahNumber} style={styles.surahGroup}>
             {/* Surah header — shown when this surah starts on this page */}
-            {firstAyah.isSurahStart && (
+            {isFirstAyah(firstAyah) && (
               <SurahHeader ayah={firstAyah} theme={theme} />
             )}
 
-            {/* Bismillah — at surah starts, not for At-Tawbah (9) */}
-            {firstAyah.isSurahStart && group.surahNumber !== 9 && (
+            {/* Bismillah — only where a surah starts, not on its later pages */}
+            {isFirstAyah(firstAyah) && hasOpeningBismillah(group.surahNumber) && (
               <Bismillah theme={theme} />
             )}
 
