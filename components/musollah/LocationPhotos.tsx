@@ -59,12 +59,13 @@ export default function LocationPhotos({ type, locationId, onRequireSignIn }: Pr
     async (fromCamera: boolean) => {
       if (!user) return;
       try {
-        const perm = fromCamera
-          ? await ImagePicker.requestCameraPermissionsAsync()
-          : await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (!perm.granted) {
-          Toast.show({ type: 'error', text1: 'Permission needed', text2: 'Allow photo access to add a picture.' });
-          return;
+        // The system photo picker needs no permission, only the camera does.
+        if (fromCamera) {
+          const perm = await ImagePicker.requestCameraPermissionsAsync();
+          if (!perm.granted) {
+            Toast.show({ type: 'error', text1: 'Permission needed', text2: 'Allow camera access to take a photo.' });
+            return;
+          }
         }
         const res = fromCamera
           ? await ImagePicker.launchCameraAsync({ quality: 0.5, allowsEditing: true })

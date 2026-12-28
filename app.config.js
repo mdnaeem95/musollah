@@ -41,14 +41,25 @@ export default {
     },
     "android": {
       "adaptiveIcon": {
-        "foregroundImage": "./assets/rihlahAppIcon.png",
-        "backgroundColor": "#ffffff"
+        // Drawn for Android's round mask, which hides the outer third of the image.
+        "foregroundImage": "./assets/rihlahAdaptiveIcon.png",
+        "backgroundColor": "#314441"
       },
       "permissions": [
-        "ACCESS_FINE_LOCATION",
-        "ACCESS_COARSE_LOCATION",
         "android.permission.ACCESS_COARSE_LOCATION",
-        "android.permission.ACCESS_FINE_LOCATION"
+        "android.permission.ACCESS_FINE_LOCATION",
+        // Lets prayer alerts go off on the minute. Without it, Android may delay them.
+        "android.permission.SCHEDULE_EXACT_ALARM"
+      ],
+      // Added by libraries but never used. Photos go through Android's photo
+      // picker, which needs no permission, and Google Play restricts READ_MEDIA_*.
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.READ_MEDIA_AUDIO",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
       ],
       "config": {
         "googleMaps": {
@@ -57,7 +68,9 @@ export default {
       },
       "googleServicesFile": "./google-services.json",
       "package": "com.naeemsani.rihlah",
-      "runtimeVersion": "exposdk:52.0.0"
+      // One runtime per app version, so an old over-the-air update can never
+      // load into a newer build.
+      "runtimeVersion": { "policy": "appVersion" }
     },
     "web": {
       "favicon": "./assets/favicon.png"
