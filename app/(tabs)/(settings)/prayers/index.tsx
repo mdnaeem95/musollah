@@ -7,7 +7,7 @@
  */
 
 import React from 'react';
-import { View, Text, StyleSheet, Switch, TouchableOpacity, Modal, ScrollView } from 'react-native';
+import { View, Text, StyleSheet, Switch, TouchableOpacity, Modal, ScrollView, Platform, Linking } from 'react-native';
 import { Picker } from '@react-native-picker/picker';
 import { FontAwesome6 } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
@@ -17,7 +17,22 @@ import * as Haptics from 'expo-haptics';
 import { useTheme } from '../../../../context/ThemeContext';
 import { useAccent } from '../../../../hooks/useAccent';
 import { usePrayerSettings } from '../../../../hooks/settings/usePrayerSettings';
+import { createLogger } from '../../../../services/logging/logger';
 import { calculateContrastColor, enter } from '../../../../utils';
+
+const logger = createLogger('Prayer Settings');
+
+/** Android 14+ turns exact alarms off for new installs, so people allow it here. */
+const CAN_ALLOW_EXACT_ALARMS = Platform.OS === 'android' && Number(Platform.Version) >= 31;
+
+const openExactAlarmSettings = async () => {
+  try {
+    await Linking.sendIntent('android.settings.REQUEST_SCHEDULE_EXACT_ALARM');
+  } catch (error) {
+    logger.warn('Could not open the exact alarm settings', { error: String(error) });
+    await Linking.openSettings();
+  }
+};
 
 // Only the 5 obligatory prayers are notifiable (Syuruk/sunrise is not a prayer
 // and was never scheduled — listing it here was misleading).
@@ -431,6 +446,44 @@ const PrayersSettings = () => {
             )}
           </BlurView>
         </MotiView>
+
+        {CAN_ALLOW_EXACT_ALARMS && (
+          <MotiView
+            from={{ opacity: 0, translateY: -20 }}
+            animate={{ opacity: 1, translateY: 0 }}
+            transition={enter(0)}
+          >
+            <SectionHeader icon="clock" label="Alerts Arriving Late?" theme={theme} />
+            <BlurView
+              intensity={20}
+              tint={isDarkMode ? 'dark' : 'light'}
+              style={[styles.settingsCard, { backgroundColor: theme.colors.secondary }]}
+            >
+              <TouchableOpacity
+                style={styles.settingRow}
+                activeOpacity={0.7}
+                accessibilityRole="button"
+                onPress={() => {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  openExactAlarmSettings();
+                }}
+              >
+                <View style={[styles.settingIcon, { backgroundColor: accent + '15' }]}>
+                  <FontAwesome6 name="clock" size={18} color={accent} />
+                </View>
+                <View style={styles.settingContent}>
+                  <Text style={[styles.settingLabel, { color: theme.colors.text.primary }]}>
+                    Allow Exact Alarms
+                  </Text>
+                  <Text style={[styles.settingDescription, { color: theme.colors.text.secondary }]}>
+                    Choose Rihlah and turn it on, so alerts come right on time
+                  </Text>
+                </View>
+                <FontAwesome6 name="chevron-right" size={16} color={theme.colors.text.muted} />
+              </TouchableOpacity>
+            </BlurView>
+          </MotiView>
+        )}
       </ScrollView>
 
       {/* Reminder Interval Picker Modal */}
